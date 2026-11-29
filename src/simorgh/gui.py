@@ -19,7 +19,9 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
-from simorgh.main import generate_totp, parse_otpauth_uri, seconds_remaining
+from simorgh.main import (
+    generate_totp, parse_otpauth_uri, seconds_remaining, validate_entry,
+)
 from simorgh.storage import (
     MAX_ACCOUNTS, MIN_PASSWORD_LEN, AccountLimitError, AccountStore, Settings,
     UsernameTakenError, WrongPasswordError, WrongRecoveryKeyError,
@@ -145,8 +147,7 @@ class AddDialog(Adw.Dialog):
                 entry.update(parsed)
                 entry["issuer"] = self.issuer.get_text().strip() or parsed["issuer"]
                 entry["account"] = self.account.get_text().strip() or parsed["account"]
-            generate_totp(entry["secret"], entry["digits"],
-                          entry["period"], entry["algorithm"])
+            validate_entry(entry)
         except (ValueError, KeyError):
             self.error.set_text("Invalid secret key")
             return
@@ -552,12 +553,11 @@ class MainWindow(Adw.ApplicationWindow):
         label.add_css_class("monospace")
         box.append(label)
 
-        def copy(*_):
-            self.get_clipboard().set(key)
-            self.toasts.add_toast(Adw.Toast(title="Recovery key copied", timeout=2))
-
-        box.append(pill_button("Copy key", copy, suggested=False))
-
+        box.append(pill_button(
+            "Copy key",
+            lambda *_: self.copy_code(key, "Recovery key copied"),
+            suggested=False))
+        
         check = Gtk.CheckButton(label="I have saved this key", halign=Gtk.Align.CENTER)
         box.append(check)
         done = pill_button("Continue", lambda *_: self.open_codes(account))
@@ -731,9 +731,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     # ----- clipboard -----
 
-    def copy_code(self, code):
+    def copy_code(self, code, message="Code copied"):
         self.get_clipboard().set(code)
-        self.toast("Code copied")
+        self.toast(message)
         if self._clip_timer:
             GLib.source_remove(self._clip_timer)
             self._clip_timer = 0
@@ -808,6 +808,9 @@ class MainWindow(Adw.ApplicationWindow):
                 return
             try:
                 self.account.export_backup(file.get_path(), password)
+            except ValueError as exc:
+                self.toast(str(exc))
+                return
             except OSError:
                 self.toast("Could not write the backup file")
                 return
@@ -863,20 +866,23 @@ class MainWindow(Adw.ApplicationWindow):
             if new != new2:
                 return "Passwords don't match"
             try:
-                self.account.change_password(old, new)
+                                key = self.account.change_password(old, new)
             except WrongPasswordError:
                 return "Wrong current password"
             except ValueError as exc:
                 return str(exc)
-            self.toast("Password changed")
+            self.nav.push(self.build_recovery_page(
+                self.account, key,
+                "Password changed. Save this new recovery key to recover your vault."))
             return None
 
         SecretsDialog(
             "Change password",
             ["Current password", f"New password (min {MIN_PASSWORD_LEN})",
              "Repeat new password"],
-            "Change", submit).present(self)
-
+            "Change", submit,
+            intro="Changing your password also replaces your recovery key.").present(self)
+        
     def new_recovery(self, *_):
         def submit(values):
             try:
@@ -984,7 +990,7 @@ class MainWindow(Adw.ApplicationWindow):
     def on_about(self, *_):
         Adw.AboutDialog(
             application_name=APP_NAME,
-            developer_name="DanialGPR", version="1.0.0",
+            developer_name="DanialGPR", version="1.0.1",
             comments="Offline two-factor (TOTP) code generator",
             website="https://github.com/DanialGPR/simorgh-authenticator",
         ).present(self)
@@ -997,7 +1003,7 @@ class App(Adw.Application):
         self.settings = Settings()
         self.menu = Gio.Menu()
         self.menu.append("Settings", "win.settings")
-        self.menu.append(f"About {APP_NAME}", "win.about")
+        self.menu.append(f"About", "win.about")
 
     def set_theme(self, value, save=True):
         scheme = {

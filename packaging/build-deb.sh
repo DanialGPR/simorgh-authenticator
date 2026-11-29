@@ -54,5 +54,6 @@ Description: Offline two-factor (TOTP) authenticator for GNOME
  leaves your computer.
 EOF
 
-dpkg-deb --root-owner-group --build "$ROOT"
-echo "Built: $ROOT.deb"
+OUT="build/simorgh_authenticator_v${VERSION}.deb"
+dpkg-deb --root-owner-group --build "$ROOT" "$OUT"
+echo "Built: $OUT"

@@ -10,19 +10,25 @@
 
 #---------------------------------------------------------------
 
+from __future__ import annotations
+
 import base64
 import json
 import os
 import secrets
+import tempfile
 import uuid
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from simorgh.main import validate_entry
+
 MAX_ACCOUNTS = 4
 MIN_PASSWORD_LEN = 10
 SCRYPT = {"n": 2**15, "r": 8, "p": 1}
+MAX_BACKUP_BYTES = 8 * 1024 * 1024
 
 
 class WrongPasswordError(Exception):
@@ -91,26 +97,41 @@ def check_password(password: str) -> None:
 
 def _write_private(path: Path, content: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(content, f)
-    os.replace(tmp, path)  # atomic: no half-written file
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(content, f)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def read_backup(path, backup_password: str) -> dict:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    if raw.get("kind") != "simorgh-backup":
-        raise ValueError("Not a Simorgh backup file")
+    with Path(path).open("rb") as backup:
+        encoded = backup.read(MAX_BACKUP_BYTES + 1)
+    if len(encoded) > MAX_BACKUP_BYTES:
+        raise ValueError("Backup file is too large")
+    raw = json.loads(encoded)
+    if not isinstance(raw, dict) or raw.get("kind") != "simorgh-backup" or raw.get("version") != 1:
+        raise ValueError("Not a supported Simorgh backup file")
     kdf = raw["kdf"]
-    if kdf["n"] > 2**17 or kdf["r"] > 16 or kdf["p"] > 4:
+    if (not isinstance(kdf, dict) or kdf.get("name") != "scrypt"
+            or not all(type(kdf.get(k)) is int for k in ("n", "r", "p"))
+            or not (2 <= kdf["n"] <= 2**17 and kdf["n"] & (kdf["n"] - 1) == 0)
+            or not 1 <= kdf["r"] <= 8 or not 1 <= kdf["p"] <= 4):
         raise ValueError("Unsupported backup parameters")
     key = _derive(backup_password, _unb64(raw["salt"]), kdf)
     try:
         plain = Fernet(key).decrypt(raw["data"].encode("ascii"))
     except InvalidToken:
         raise WrongPasswordError("Wrong backup password or corrupted file") from None
-    return json.loads(plain)
+    data = json.loads(plain)
+    if (not isinstance(data, dict) or not isinstance(data.get("username"), str)
+            or not isinstance(data.get("entries"), list)):
+        raise ValueError("Invalid backup contents")
+    for entry in data["entries"]:
+        validate_entry(entry)
+    return data
 
 
 class Account:
@@ -178,16 +199,25 @@ class Account:
         self.entries = [e for e in self.entries if e["id"] != entry_id]
         self.save()
 
-    def change_password(self, old: str, new: str) -> None:
+    def _rotate_credentials(self, raw: dict, password: str, entries: list) -> str:
+        data_key = Fernet.generate_key()
+        recovery_key = new_recovery_key()
+        raw["pw"] = _wrap(data_key, password, raw["kdf"])
+        raw["rec"] = _wrap(data_key, _norm_recovery(recovery_key), raw["kdf"])
+        raw["data"] = _encrypt_entries(data_key, entries)
+        _write_private(self.path, raw)
+        self._data_key = data_key
+        self.entries = entries
+        return recovery_key
+
+    def change_password(self, old: str, new: str) -> str:
         self._require_unlocked()
         check_password(new)
         if not self.verify_password(old):
             raise WrongPasswordError("Wrong password")
-        raw = self._read()
-        raw["pw"] = _wrap(self._data_key, new, raw["kdf"])
-        _write_private(self.path, raw)
+        return self._rotate_credentials(self._read(), new, self.entries)
 
-    # Returns the NEW recovery key; the old one stops working. Leaves the account unlocked.
+    # Returns the new recovery key and leaves the account unlocked.
     def reset_with_recovery(self, recovery_key: str, new_password: str) -> str:
         check_password(new_password)
         raw = self._read()
@@ -196,24 +226,13 @@ class Account:
             plain = Fernet(data_key).decrypt(raw["data"].encode("ascii"))
         except InvalidToken:
             raise WrongRecoveryKeyError("Wrong recovery key") from None
-        new_key = new_recovery_key()
-        raw["pw"] = _wrap(data_key, new_password, raw["kdf"])
-        raw["rec"] = _wrap(data_key, _norm_recovery(new_key), raw["kdf"])
-        _write_private(self.path, raw)
-        self._data_key = data_key
-        self.entries = json.loads(plain)
-        return new_key
+        return self._rotate_credentials(raw, new_password, json.loads(plain))
 
-    # Replaces the recovery key (the old one stops working). Needs the password.
     def regenerate_recovery(self, password: str) -> str:
         self._require_unlocked()
         if not self.verify_password(password):
             raise WrongPasswordError("Wrong password")
-        raw = self._read()
-        new_key = new_recovery_key()
-        raw["rec"] = _wrap(self._data_key, _norm_recovery(new_key), raw["kdf"])
-        _write_private(self.path, raw)
-        return new_key
+        return self._rotate_credentials(self._read(), password, self.entries)
 
     def export_backup(self, path, backup_password: str) -> None:
         self._require_unlocked()
@@ -222,13 +241,16 @@ class Account:
         salt = secrets.token_bytes(16)
         key = _derive(backup_password, salt, params)
         payload = json.dumps({"username": self.username, "entries": self.entries})
-        _write_private(Path(path), {
+        backup = {
             "version": 1,
             "kind": "simorgh-backup",
             "kdf": params,
             "salt": _b64(salt),
             "data": Fernet(key).encrypt(payload.encode("utf-8")).decode("ascii"),
-        })
+        }
+        if len(json.dumps(backup)) > MAX_BACKUP_BYTES:
+            raise ValueError("Backup file is too large")
+        _write_private(Path(path), backup)
 
     # Adds entries not already present. Returns how many were added.
     def merge_entries(self, entries: list) -> int:
@@ -239,6 +261,7 @@ class Account:
             if (e["issuer"], e["account"], e["secret"]) in seen:
                 continue
             self.entries.append({**e, "id": uuid.uuid4().hex})
+            seen.add((e["issuer"], e["account"], e["secret"]))
             added += 1
         self.save()
         return added

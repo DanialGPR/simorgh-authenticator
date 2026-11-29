@@ -21,7 +21,7 @@ Requires Ubuntu 24.04+ or Debian 13+ (GTK 4.10+ and libadwaita 1.5+).
 Download the `.deb` from the [latest release](https://github.com/DanialGPR/simorgh-authenticator/releases/latest), then:
 
 ```
-sudo apt install ./simorgh-authenticator_1.0.0_all.deb
+sudo apt install ./simorgh_authenticator_v1.0.1.deb
 ```
 
 `apt` installs the dependencies for you (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `python3-cryptography`). Don't use plain `dpkg -i`, because it doesn't resolve them.
@@ -48,7 +48,7 @@ Run the tests with `python -m pytest -v`. Build the package with `./packaging/bu
 
 - Each account has a random data key that encrypts your entries (Fernet: AES-128-CBC with HMAC-SHA256).
 - The data key is stored twice, wrapped by a key derived from your password and by one derived from your recovery key. Both derivations use scrypt (N=2^15, r=8, p=1).
-- Changing your password re-wraps the data key without re-encrypting your entries.
+- Changing your password, resetting it with a recovery key, or generating a new recovery key re-encrypts the vault with a fresh data key and issues a new recovery key. Save the replacement key when prompted. Older vault copies remain accessible with their original credentials.
 - Files are stored in `~/.config/simorgh/` with owner-only permissions.
 
 **Important:**

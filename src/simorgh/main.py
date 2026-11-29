@@ -29,6 +29,24 @@ def decode_secret(secret_b32: str) -> bytes:
     cleaned += "=" * (-len(cleaned) % 8)
     return base64.b32decode(cleaned)
 
+def validate_entry(entry: dict) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid authenticator entry")
+    for field in ("issuer", "account", "secret"):
+        if not isinstance(entry.get(field), str):
+            raise ValueError(f"Invalid {field}")
+    if not isinstance(entry.get("notes", ""), str):
+        raise ValueError("Invalid notes")
+    if type(entry.get("digits")) is not int or not 6 <= entry["digits"] <= 8:
+        raise ValueError("Code length must be 6 to 8 digits")
+    if type(entry.get("period")) is not int or not 1 <= entry["period"] <= 86400:
+        raise ValueError("Invalid code period")
+    if not isinstance(entry.get("algorithm"), str) or entry["algorithm"].upper() not in _ALGORITHMS:
+        raise ValueError("Unsupported code algorithm")
+    if not decode_secret(entry["secret"]):
+        raise ValueError("Empty secret key")
+
+
 def hotp(key: bytes, counter: int, digits: int = 6, algorithm: str = "SHA1") -> str:
     digest_fn = _ALGORITHMS[algorithm.upper()]
     msg = struct.pack(">Q", counter)
@@ -71,7 +89,7 @@ def parse_otpauth_uri(uri: str) -> dict:
         "account": account.strip(),
         "secret": params["secret"],
         "digits": int(params.get("digits", 6)),
-        "period": int(params.get("period"), 30),
+        "period": int(params.get("period", 30)),
         "algorithm": params.get("algorithm", "SHA1").upper(),
     }
 
